@@ -14,9 +14,9 @@ systems
 			'token interval'               = 86400 // 1 day
 			'token limit'                  = 2592000 // ~1 month (30 days)
 			'domain name'                  = none
-			'base uri'                     = "https://app.alan-platform.com/USERNAME/auth/"
+			'base uri'                     = "https://app.alan-platform.com/GYZS/auth/"
 			'known uris'                   = (
-				'https://app.alan-platform.com/USERNAME/client/' = "Client"
+				'https://app.alan-platform.com/GYZS/client/' = "Client"
 			)
 			'openid authority issuer uris' = ( )
 			'openid authority client ids'  = ( )
@@ -30,6 +30,11 @@ systems
 			at 30
 
 	'connector-platform-versions'
+		configuration: 'default'
+		instance-data: local
+		schedule: never
+
+	'connector-gyzs-products'
 		configuration: 'default'
 		instance-data: local
 		schedule: never

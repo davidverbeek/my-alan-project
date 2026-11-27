@@ -1,5 +1,6 @@
 interfaces
 	'platform-versions'
+	'gyzs-products'
 
 models
 	'model'
@@ -13,6 +14,7 @@ systems
 				'providing'/ ( )
 				'consuming'/ (
 					['platform-versions'] = consume 'connector-platform-versions'/'interface'
+					['gyzs-products'] = consume 'connector-gyzs-products'/'interface'
 				)
 			)
 			'model' = provide 'model'
@@ -33,7 +35,13 @@ systems
 			'interface' = provide 'platform-versions'
 		)
 
+	'connector-gyzs-products': 'connector'
+		project / (
+			'interface' = provide 'gyzs-products'
+		)
+
 provided-connections
-	'auth'       = 'sessions'::'http'
-	'client'     = 'client'::'http'
-	'webservice' = 'connector-platform-versions'::'http'
+	'auth'        = 'sessions'::'http'
+	'client'      = 'client'::'http'
+	'webservice'  = 'connector-platform-versions'::'http'
+	'webservice1' = 'connector-gyzs-products'::'http'

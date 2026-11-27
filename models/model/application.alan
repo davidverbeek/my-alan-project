@@ -3,6 +3,7 @@ users
 
 interfaces
 	'platform-versions' ( ) = .'Platform Versions'
+	'gyzs-products' ( ) = .'Gyzs Products'
 
 root {
 	'Platform Versions': group {
@@ -66,8 +67,21 @@ root {
 			}
 		}
 	}
+	'Gyzs Products': group {
+		can-update: interface 'gyzs-products'
+
+		'Synchronize Products': command { } external
+		'Export Products': command { } external
+		'Products': collection ['Product'] {
+			'Product': text
+			'ProductSku': text
+			'ProductID': number 'pid'
+			'Name': text
+		}
+	}
 }
 
 numerical-types
 	'seconds' @duration: seconds
 	'date and time': time-in-seconds in 'seconds' @date-time
+	'pid'

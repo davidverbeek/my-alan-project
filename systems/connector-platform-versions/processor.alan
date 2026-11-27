@@ -49,8 +49,8 @@ routine 'message' on command 'Send Message'
 do {
 	let $'msg' = $
 	let $'json' = true => call 'network'::'http' with (
-		$'server'         = "https://dist.alan-platform.com"
-		$'path'           = "/share/versions/test"
+		$'server'         = "https://gyzs.gyzsdevm2.hypernode.io"
+		$'path'           = "/pdata/getdatafromalan.php"
 		$'authentication' = unset
 		$'request'        = new (
 			'method' = option 'post'
