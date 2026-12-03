@@ -1,7 +1,7 @@
 provider {
 	let $'response' = true => call 'network'::'http' with (
 		$'server'         = "https://gyzs.gyzsdevm2.hypernode.io"
-		$'path'           = "/pdata/dataforalan1.json"
+		$'path'           = "/pdata/pdata.json"
 		$'authentication' = unset
 		$'request'        = new (
 			'method' = option 'get'
@@ -13,30 +13,25 @@ provider {
 
 	switch $'response'.'status' => is ( 200 ) (
 		| true => {
-			// several operations are performed in sequence: parse binary response data as UTF-8 text, parse the text as JSON and validate the JSON against the schema:
-			let $'data' = ^ $'response'.'content' => call 'unicode'::'import' with ( $'encoding' = "UTF-8" ) => parse as JSON => decorate as {
-				'allProducts': collection {
-					'product_id': integer
-					'description': text
-				}
+			let $'data' = ^ $'response'.'content' => call 'unicode'::'import' with ( $'encoding' = "UTF-8" ) => parse as JSON => decorate as collection {
+				'product_id': text
+				'sku': text
+				'name': text
+				'buying_price': integer << ( 4 )
+				'selling_price': integer << ( 4 )
 			} || throw "unable to parse JSON"
 
-			// this dataset is provided to the Alan application:
 			(
-				'Products' = walk $'data'.'allProducts' as $ => create (
-					'Product' = key
-					'ProductSku' = key
-					'ProductID' = $ .'product_id'
-					'Name' = $ .'description'
+				'Products' = walk $'data' as $ => create (
+					'product_id' = $ .'product_id'
+					'product_sku' = $ .'sku'
+					'product_name' = $ .'name'
+					'product_bp' = $ .'buying_price'
+					'product_sp' = $ .'selling_price'
 				)
-			/*'Products' = create (
-				'Product' = "kay yaar wha"
-				'ProductID' = 12
-				'Name' = "heelo"
-			) */
 			)
 		}
-		| false => throw "unexepected response code"
+		| false => throw "unexpected response code"
 	)
 }
 // execute the above logic to provide a dataset directly when starting:

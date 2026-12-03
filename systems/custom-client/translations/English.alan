@@ -1,0 +1,6 @@
+language: "English"
+engine language: english
+	'All Products' : "All Products"
+	'GYZS' : "GYZS"
+	'Hello World' : "Hello World"
+	'Product Management' : "Product Management"

@@ -1,13 +1,14 @@
 root {
 	'Synchronize Products': command { }
 	'Export Products': command { }
-	'Products': collection ['Product'] {
-		'Product': text
-		'ProductSku': text
-		'ProductID': number 'pid'
-		'Name': text
+	'Products': collection ['product_id'] {
+		'product_id': text
+		'product_sku': text
+		'product_name': text
+		'product_bp': number 'decimal4'
+		'product_sp': number 'decimal4'
 	}
 }
 
 numerical-types
-	'pid'
+	'decimal4'

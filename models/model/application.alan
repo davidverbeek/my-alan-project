@@ -72,11 +72,12 @@ root {
 
 		'Synchronize Products': command { } external
 		'Export Products': command { } external
-		'Products': collection ['Product'] {
-			'Product': text
-			'ProductSku': text
-			'ProductID': number 'pid'
-			'Name': text
+		'Products': collection ['product_id'] @descending: .'product_id' {
+			'product_id': text
+			'product_sku': text @identifying
+			'product_name': text
+			'product_bp': number 'decimal4'
+			'product_sp': number 'decimal4'
 		}
 	}
 }
@@ -84,4 +85,8 @@ root {
 numerical-types
 	'seconds' @duration: seconds
 	'date and time': time-in-seconds in 'seconds' @date-time
-	'pid'
+	'decimal4'
+		@numerical-type: (
+			label: ""
+			decimals: 4
+		)

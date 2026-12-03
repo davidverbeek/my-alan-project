@@ -25,8 +25,9 @@ imported-interfaces
 		'Synchronize Products': command => execute 'Synchronize Products' ( )
 		'Export Products': command => execute 'Export Products' ( )
 		'Products': collection = 'Products' (
-			'ProductSku': text = 'ProductSku'
-			'ProductID': number = 'ProductID'
-			'Name': text = 'Name'
+			'product_sku': text = 'product_sku'
+			'product_name': text = 'product_name'
+			'product_bp': number = 'product_bp'
+			'product_sp': number = 'product_sp'
 		)
 	)
