@@ -1,4 +1,6 @@
 #!/bin/bash
+# jq filters are written in single quotes on purpose: their $names belong to jq, not to the shell
+# shellcheck disable=SC2016
 set -e
 
 # Alan is...
@@ -9,7 +11,7 @@ set -e
 # If an "offline" file is present in the project, it will not download anything.
 
 
-VERSION="2024.2"
+VERSION="2026.2"
 export ALAN_COMPILER_LOG=${ALAN_COMPILER_LOG:-warning} # default log level: warning
 
 function find_up {
@@ -42,7 +44,8 @@ function download_self {
 		fi
 		curl -s "https://dist.alan-platform.com/share/alan/alan-$VERSION-$PLATFORM.tar.gz" | tar xzfC - "$SCRIPTDIR"
 		if [[ $STARTOVER == "true" ]]; then
-			echo "Alan has been upgraded. Please run your command again."
+			# ./alan upgrade runs the fetch and continues in the new script itself
+			[[ -n ${ALAN_UPGRADE_FETCH:-} ]] || echo "Alan has been upgraded. Please run your command again."
 			exit 1
 		fi
 	}
@@ -58,10 +61,1137 @@ function check_versions_cache {
 		CACHE_VERSION=$("$SCRIPTDIR/.alan/alan-tools/jq" -j -c -S '.' < "$SCRIPTDIR/.alan/.versions-fetched.json")
 
 		if [[ "$USER_VERSION" != "$CACHE_VERSION" ]]; then
-			echo "The versions.json file has been modified. Please run 'alan fetch' again."
+			if [[ -f "$SCRIPTDIR/.alan/upgrade/state.json" ]]; then
+				echo "An upgrade is in progress; run ./alan upgrade to continue it (or ./alan upgrade --abort)."
+			else
+				echo "The versions.json file has been modified. Please run 'alan fetch' again."
+			fi
 			exit 1
 		fi
 	fi
+}
+
+function assemble_agent_guide {
+	# .alan/AGENTS.md is the platform guide followed by a section for each fetched bundle (project build
+	# environment, interface types, then system types). A bundle that ships an AGENTS.md provides its own
+	# section; the others get the section that comes with this script in .alan/agents, at the same path
+	# as the bundle under .alan/devenv. The platform guide is there even when no devenv is fetched. Built
+	# in a temporary file and moved into place. Without the platform guide in .alan/agents the existing
+	# file is left as it is.
+	local devenv="$SCRIPTDIR/.alan/devenv"
+	local agents="$SCRIPTDIR/.alan/agents"
+	local out="$SCRIPTDIR/.alan/AGENTS.md"
+	local dir part
+	[[ -f "$agents/platform/AGENTS.md" ]] || return 0
+	: > "$out.tmp"
+	for dir in "$devenv/platform" "$devenv/platform/project-build-environment" "$devenv"/platform/if-types/* "$devenv"/system-types/*; do
+		[[ -d "$dir" || $dir == "$devenv/platform" ]] || continue
+		part="$dir/AGENTS.md"
+		[[ -f "$part" ]] || part="$agents/${dir#"$devenv/"}/AGENTS.md"
+		[[ -f "$part" ]] || continue
+		{
+			echo "<!-- source: ${part#"$SCRIPTDIR/"} -->"
+			echo
+			cat "$part"
+			echo
+		} >> "$out.tmp"
+	done
+	mv -f "$out.tmp" "$out"
+}
+
+function seed_agent_files {
+	# The root AGENTS.md and CLAUDE.md belong to the project: create them once, never overwrite.
+	# A root AGENTS.md that is an old copy of the generic guide (recognised by its title line and
+	# the header sentence every shipped version carried) is moved aside and replaced by the stub.
+	local backup="$SCRIPTDIR/.alan/AGENTS.md.previous"
+	mkdir -p "$SCRIPTDIR/.alan"
+	if [[ -f "$SCRIPTDIR/AGENTS.md" ]] \
+		&& head -n 1 "$SCRIPTDIR/AGENTS.md" | grep -q '^# Alan Platform Project' \
+		&& head -n 8 "$SCRIPTDIR/AGENTS.md" | grep -q 'file is generic to all Alan projects'; then
+		if [[ -e "$backup" ]]; then
+			backup="$backup.$(date +%Y%m%d%H%M%S)"
+		fi
+		mv "$SCRIPTDIR/AGENTS.md" "$backup"
+		echo "AGENTS.md was a copy of the generic guide and is replaced by a project stub; old copy: ${backup#"$SCRIPTDIR/"}"
+	fi
+	if [[ ! -f "$SCRIPTDIR/AGENTS.md" ]]; then
+		cat > "$SCRIPTDIR/AGENTS.md" <<-'EOF'
+		# Agent instructions for this project
+
+		Generic Alan platform guide: @.alan/AGENTS.md
+		Read it first. `./alan fetch` replaces it; do not edit it. Missing on a fresh clone until `./alan fetch` has run.
+
+		## Project notes
+
+		Project-specific facts, conventions and gotchas go here. This file is never overwritten by the platform.
+		EOF
+	elif ! grep -q '\.alan/AGENTS\.md' "$SCRIPTDIR/AGENTS.md"; then
+		echo "Note: AGENTS.md does not mention .alan/AGENTS.md; add a line pointing agents at it, or they will not find the platform guide."
+	fi
+	if [[ ! -f "$SCRIPTDIR/CLAUDE.md" ]]; then
+		echo "@AGENTS.md" > "$SCRIPTDIR/CLAUDE.md"
+	elif ! grep -q 'AGENTS\.md' "$SCRIPTDIR/CLAUDE.md"; then
+		echo "Note: CLAUDE.md does not import AGENTS.md; add the line '@AGENTS.md' so Claude Code reads it."
+	fi
+}
+
+# ---- upgrade -------------------------------------------------------------------------------------
+# ./alan upgrade platform <target> | system-type <type>   (design: versions/docs/upgrade-design.md)
+# Published inputs per platform version under $UPGRADE_SOURCE/<version>/: versions.json, upgrade.json
+# (marks a release that ./alan upgrade can drive) and RELEASE.md (the platform notes). There is no
+# latest version: the target is always named.
+# Every bundle (a system type, the model, the interface) carries its own upgrade transformations:
+# upgrade/<old version>/package, run with upgrade/template-engine, or upgrade/upgrade.sh where the
+# bundle ships one. No upgrade/<old version> means that component is upgraded by hand. After the
+# transformations the pretty printer formats every directory of a changed component.
+# Before the fetch, the old version's devenv moves to .alan/upgrade/devenv.before. While a directory
+# is transformed, its link files that lead into .alan/devenv lead there instead, so a transformation
+# reads the old stdlib, contracts and build outputs; afterwards they are put back.
+# A new upgrade first fetches the latest builds of the current versions, this script included, so
+# that the newest upgrade procedure plans it; a replaced script restarts the command once.
+# The plan and the progress live in .alan/upgrade/state.json, written before anything in the project
+# changes, so that an interruption (the fetch replaces this script; a step fails) resumes exactly
+# where it stopped. The report lists what is left to do by hand and the RELEASE.md of every changed
+# component, which the fetch put in its bundle.
+
+UPGRADE_SOURCE=${ALAN_UPGRADE_SOURCE:-https://dist.alan-platform.com/share/versions}
+UPGRADE_DIR="$SCRIPTDIR/.alan/upgrade"
+UPGRADE_STATE="$UPGRADE_DIR/state.json"
+UPGRADE_LOCK="$UPGRADE_DIR/lock"
+UPGRADE_LOG="$UPGRADE_DIR/upgrade.log"
+UPGRADE_OLD_DEVENV="$UPGRADE_DIR/devenv.before"
+UPGRADE_LINKS="$UPGRADE_DIR/links"
+UPGRADE_STATE_FORMAT=2
+UPGRADE_FETCH_COMMAND=${ALAN_UPGRADE_FETCH_COMMAND:-}   # one executable path replacing "./alan fetch"; tests only
+UP_TEMP_DIRS=()
+UP_ARGS=()
+UP_HOLDS_LOCK=""
+
+function upgrade_usage {
+	echo "Usage:"
+	echo "  alan upgrade platform <target> [options]     Move the platform to <target>."
+	echo "                                               At the target already: move the system types only."
+	echo "  alan upgrade system-type <type> [options]    Move one system type to the version the current"
+	echo "                                               platform version publishes."
+	echo "  alan upgrade [options]                       Continue an interrupted upgrade."
+	echo "Options:"
+	echo "  --dry-run             Print the plan (or the remaining steps of an interrupted upgrade), change nothing."
+	echo "  --yes                 Do not ask for confirmation."
+	echo "  --retry-interrupted   Retry the step that was interrupted in the previous run (restore its files first)."
+	echo "  --notes               Print the release notes of the target platform version and exit."
+	echo "  --prompt              Print a prompt for an AI coding agent about the current upgrade and exit."
+	echo "  --source <dir|url>    Read versions.json, upgrade.json and RELEASE.md from there."
+	echo "  --abort               Undo versions.json and .alan of an unfinished upgrade and remove .alan/upgrade;"
+	echo "                        list the directories whose files the upgrade changed."
+	echo ""
+	echo "If an upgrade stops:"
+	echo "  ./alan upgrade                       Continue where it stopped (also after ./alan replaced itself)."
+	echo "  ./alan upgrade --dry-run             Show the steps that are left."
+	echo "  ./alan upgrade --retry-interrupted   Retry the interrupted step, after restoring its directory."
+	echo "  ./alan upgrade --prompt              Print a hand-over prompt for an AI coding agent."
+	echo "  ./alan upgrade --abort               Undo versions.json and .alan, and list the directories to restore."
+	echo "A failed build: fix the topmost error, then run ./alan upgrade again."
+	echo "Everything is logged in .alan/upgrade/upgrade.log; the plan is in .alan/upgrade/state.json."
+}
+
+function upgrade_cleanup {
+	# exit handler: temporary directories, and the lock when this run holds it
+	local d
+	for d in "${UP_TEMP_DIRS[@]}"; do rm -rf "$d"; done
+	if [[ -n $UP_HOLDS_LOCK ]]; then
+		UP_HOLDS_LOCK=""
+		rmdir "$UPGRADE_LOCK" 2>/dev/null
+	fi
+	return 0
+}
+
+function upgrade_mktemp {
+	# upgrade_mktemp <variable>: a temporary directory, removed when the script exits
+	local d
+	d=$(mktemp -d) || upgrade_fail "Cannot create a temporary directory."
+	UP_TEMP_DIRS+=("$d")
+	printf -v "$1" '%s' "$d"
+}
+
+function upgrade_jq {
+	# jq without carriage returns (a Windows jq may print CRLF); the exit status is jq's own. A file as
+	# the last argument is read from stdin: the Windows jq 1.5 crashes (exit 139) on an absolute path
+	# such as /d/project/versions.json, which Git Bash hands it as D:/project/versions.json. Every caller
+	# passes a file as an absolute path; a filter or an option value never starts with '/'.
+	if [[ $# -gt 1 && ${!#} == /* && -f ${!#} ]]; then
+		"$SCRIPTDIR/.alan/alan-tools/jq" "${@:1:$#-1}" < "${!#}" | tr -d '\r'
+	else
+		"$SCRIPTDIR/.alan/alan-tools/jq" "$@" | tr -d '\r'
+	fi
+	return "${PIPESTATUS[0]}"
+}
+
+function upgrade_fail {
+	echo "$*" >&2
+	if [[ -f $UPGRADE_STATE ]]; then
+		echo "The plan is kept in .alan/upgrade/state.json; ./alan upgrade --help lists how to continue, inspect or abort it." >&2
+		echo "For an AI coding agent: ./alan upgrade --prompt says what to do next." >&2
+	fi
+	exit 1
+}
+
+function upgrade_is_id {
+	# a version or type name: letters, digits, '.', '_', '-' (it ends up in paths and step names)
+	[[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+
+function upgrade_get {
+	# upgrade_get <relative path> <destination>: copy a published file from $UPGRADE_SOURCE
+	local rel=$1 dest=$2
+	if [[ $UPGRADE_SOURCE == http://* || $UPGRADE_SOURCE == https://* ]]; then
+		curl -s --fail --max-time 30 "$UPGRADE_SOURCE/$rel" -o "$dest" || return 1
+	else
+		cp "$UPGRADE_SOURCE/$rel" "$dest" 2>/dev/null || return 1
+	fi
+}
+
+function upgrade_run_logged {
+	# upgrade_run_logged <command...>: output to the terminal and the log; fails when the command or the log
+	# write fails. The compilers report errors only: their warnings can run into the hundreds and hide the errors.
+	local statuses
+	ALAN_COMPILER_LOG=error "$@" 2>&1 | tee -a "$UPGRADE_LOG"
+	statuses=("${PIPESTATUS[@]}")
+	[[ ${statuses[0]} -eq 0 ]] || return "${statuses[0]}"
+	[[ ${statuses[1]} -eq 0 ]] || { echo "Cannot write .alan/upgrade/upgrade.log." >&2; return "${statuses[1]}"; }
+	return 0
+}
+
+function upgrade_log_time {
+	# upgrade_log_time <what>: a line with the time in the log, so the log shows how long each phase took
+	printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$UPGRADE_LOG" || upgrade_fail "Cannot write .alan/upgrade/upgrade.log."
+}
+
+function upgrade_wiring_file {
+	if [[ -f "$INSTALL_ROOT/wiring.alan" ]]; then
+		echo "$INSTALL_ROOT/wiring.alan"
+	elif [[ -f "$INSTALL_ROOT/wiring/wiring.alan" ]]; then
+		echo "$INSTALL_ROOT/wiring/wiring.alan"
+	else
+		return 1
+	fi
+}
+
+function upgrade_wiring_systems {
+	# upgrade_wiring_systems [source]: the systems of the wiring as JSON, { "<type>": ["<name>", ...] }:
+	# from the compiled wiring that the last build left in dist/project.pkg, else (or with "source") from
+	# wiring.alan, one "'name': 'type'" line each
+	local pkg="$INSTALL_ROOT/dist/project.pkg" json="" wiring
+	if [[ ${1:-} != source && -f $pkg ]] && command -v unzip > /dev/null 2>&1; then
+		json=$(unzip -p "$pkg" package/wiring.alan.json 2>/dev/null \
+			| upgrade_jq -c '.systems | to_entries | group_by(.value."system type") | map({ key: .[0].value."system type", value: map(.key) }) | from_entries' 2>/dev/null) || json=""
+	fi
+	if [[ -n $json ]]; then
+		printf '%s\n' "$json"
+		return 0
+	fi
+	wiring=$(upgrade_wiring_file) || upgrade_fail "No wiring.alan found in $INSTALL_ROOT."
+	awk '
+		{ sub(/\r$/, "") }
+		match($0, /^[ \t]*'\''[^'\'']+'\'':[ \t]*'\''[^'\'']+'\''[ \t]*$/) {
+			line = $0
+			sub(/^[ \t]*'\''/, "", line)
+			name = line; sub(/'\''.*/, "", name)
+			t = line; sub(/^[^'\'']*'\'':[ \t]*'\''/, "", t); sub(/'\''.*/, "", t)
+			print name "\t" t
+		}' "$wiring" \
+		| upgrade_jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t")) | group_by(.[1]) | map({ key: .[0][1], value: map(.[0]) }) | from_entries'
+}
+
+function upgrade_systems_of_type {
+	# upgrade_systems_of_type <type>: one system name per line; the list frozen in the plan when there is one
+	if [[ $(upgrade_state_get '.systems | type') == "object" ]]; then
+		upgrade_state_get --arg t "$1" '.systems[$t] // [] | .[]'
+	else
+		upgrade_wiring_systems | upgrade_jq -r --arg t "$1" '.[$t] // [] | .[]'
+	fi
+}
+
+function upgrade_platform_notes {
+	# upgrade_platform_notes <version>: the published release notes of a platform version
+	local work
+	upgrade_mktemp work
+	if upgrade_get "$1/RELEASE.md" "$work/RELEASE.md"; then
+		cat "$work/RELEASE.md"
+	else
+		echo "No release notes are published for platform $1."
+	fi
+}
+
+function upgrade_lock {
+	mkdir -p "$UPGRADE_DIR"
+	if ! mkdir "$UPGRADE_LOCK" 2>/dev/null; then
+		echo "Another upgrade is running in this project (lock .alan/upgrade/lock). Remove the lock only when no other ./alan upgrade runs." >&2
+		exit 1
+	fi
+	UP_HOLDS_LOCK=1
+}
+
+# -- state: a JSON document; UP_STATE_JSON holds it between steps, every change goes through upgrade_save_state
+
+function upgrade_save_state {
+	local tmp="$UPGRADE_STATE.tmp"
+	printf '%s\n' "$UP_STATE_JSON" | upgrade_jq --tab '.' > "$tmp" || upgrade_fail "Cannot write the plan (.alan/upgrade/state.json)."
+	mv -f "$tmp" "$UPGRADE_STATE"
+}
+
+function upgrade_state_set {
+	# upgrade_state_set <jq filter> [jq args...]: update UP_STATE_JSON and save it
+	local filter=$1; shift
+	UP_STATE_JSON=$(printf '%s' "$UP_STATE_JSON" | upgrade_jq -c "$@" "$filter") || upgrade_fail "Cannot update the plan."
+	upgrade_save_state
+}
+
+function upgrade_state_get {
+	printf '%s' "$UP_STATE_JSON" | upgrade_jq -r "$@"
+}
+
+function upgrade_load_state {
+	UP_STATE_JSON=$(upgrade_jq -c '.' "$UPGRADE_STATE") || upgrade_fail "Cannot read .alan/upgrade/state.json."
+	[[ $(upgrade_state_get '.format // 1') == "$UPGRADE_STATE_FORMAT" ]] \
+		|| upgrade_fail "The upgrade in .alan/upgrade/state.json was started by another ./alan (plan format $(upgrade_state_get '.format // 1'), this script reads $UPGRADE_STATE_FORMAT); finish it with that version, or run ./alan upgrade --abort."
+}
+
+function upgrade_manual {
+	# upgrade_manual <text>: add a manual item to the plan (once)
+	upgrade_state_set 'if (.manual | index($m)) then . else .manual += [$m] end' --arg m "$1"
+}
+
+function upgrade_resolve {
+	# upgrade_resolve <mode> <arg> <work dir>: builds UP_STATE_JSON (not saved) for a new upgrade
+	local mode=$1 arg=$2 work=$3
+	local project_versions="$INSTALL_ROOT/versions.json" current target
+	[[ -f $project_versions ]] || upgrade_fail "No versions.json in $INSTALL_ROOT."
+	current=$(upgrade_jq -r '."platform version" // empty' "$project_versions")
+	[[ -n $current ]] || upgrade_fail "versions.json has no platform version."
+	upgrade_is_id "$current" || upgrade_fail "Unexpected characters in the platform version $current."
+	if [[ $mode == "platform" ]]; then
+		target=$arg
+	else
+		target=$current
+	fi
+	upgrade_is_id "$target" || upgrade_fail "Unexpected characters in the target platform version $target."
+	upgrade_get "$target/versions.json" "$work/target.versions.json" || upgrade_fail "Platform version $target is not published at $UPGRADE_SOURCE."
+	[[ $(upgrade_jq -r '."platform version" // empty' "$work/target.versions.json") == "$target" ]] || upgrade_fail "The published versions.json of $target declares another platform version; refusing to continue."
+	# upgrade.json marks a release whose bundles follow the upgrade/<old version> convention; older
+	# releases ship other upgrade scripts or none, so they are refused. It names no platform version:
+	# its directory does.
+	upgrade_get "$target/upgrade.json" "$work/target.upgrade.json" \
+		|| upgrade_fail "Cannot read $target/upgrade.json from $UPGRADE_SOURCE: either $target predates ./alan upgrade (then upgrade by hand following its release notes) or the source is not reachable."
+	if [[ $mode == "platform" && $current != "$target" ]]; then
+		upgrade_jq -e '(."upgrades from" | type == "array") and all(."upgrades from"[]; type == "string")' "$work/target.upgrade.json" > /dev/null \
+			|| upgrade_fail "The upgrade.json of $target has no usable list of supported base versions."
+		# an empty list is valid: no upgrade path to the target has been specified yet
+		upgrade_jq -e '."upgrades from" | length > 0' "$work/target.upgrade.json" > /dev/null \
+			|| upgrade_fail "No upgrade path to platform $target has been specified yet; this project stays at $current."
+		upgrade_jq -e --arg c "$current" '."upgrades from" | index($c) != null' "$work/target.upgrade.json" > /dev/null \
+			|| upgrade_fail "Platform $target upgrades from: $(upgrade_jq -r '."upgrades from" | join(" ")' "$work/target.upgrade.json"); this project is at $current. Upgrade to one of those first."
+	fi
+	local types="{}" type from to
+	while IFS= read -r type; do
+		[[ -n $type ]] || continue
+		if [[ $mode == "system-type" && $type != "$arg" ]]; then continue; fi
+		from=$(upgrade_jq -r --arg t "$type" '."system types"[$t].version // empty' "$project_versions")
+		[[ -n $from ]] || upgrade_fail "versions.json has no version for system type $type."
+		to=$(upgrade_jq -r --arg t "$type" '."system types"[$t].version // empty' "$work/target.versions.json")
+		if [[ -z $to ]]; then
+			# from wiring.alan itself: this runs before the preflight build, so dist/project.pkg may be older
+			local wiring_systems users
+			wiring_systems=$(upgrade_wiring_systems source) || upgrade_fail "Cannot read the systems of wiring.alan."
+			users=$(printf '%s' "$wiring_systems" | upgrade_jq -r --arg t "$type" '.[$t] // [] | .[]' | tr '\n' ' ')
+			[[ -n ${users// /} ]] \
+				|| upgrade_fail "System type $type is not published for platform $target, and no system in the wiring uses it: remove it from versions.json, run ./alan fetch, then run the same ./alan upgrade command again."
+			upgrade_fail "System type $type is not published for platform $target; these systems use it: ${users% }. Replace or remove them first."
+		fi
+		if ! { upgrade_is_id "$type" && upgrade_is_id "$from" && upgrade_is_id "$to"; }; then
+			upgrade_fail "Unexpected characters in system type $type or its versions ($from, $to)."
+		fi
+		[[ $from != "$to" ]] || continue
+		types=$(printf '%s' "$types" | upgrade_jq -c --arg t "$type" --arg f "$from" --arg to "$to" '.[$t] = { from: $f, to: $to }')
+	done < <(upgrade_jq -r '."system types" | keys[]' "$project_versions")
+	if [[ $mode == "system-type" ]]; then
+		upgrade_jq -e --arg t "$arg" '."system types" | has($t)' "$project_versions" > /dev/null || upgrade_fail "System type $arg is not in versions.json."
+	fi
+	UP_STATE_JSON=$(upgrade_jq -n -c --arg mode "$mode" --arg arg "$arg" --arg source "$UPGRADE_SOURCE" --arg current "$current" --arg target "$target" \
+		--argjson types "$types" --argjson format "$UPGRADE_STATE_FORMAT" \
+		'{ format: $format, mode: $mode, arg: $arg, source: $source, current: $current, target: $target, phase: "planned", "model from": "", "interface from": "", types: $types, done: [], running: "", manual: [] }')
+}
+
+function upgrade_print_plan {
+	local current target
+	current=$(upgrade_state_get '.current'); target=$(upgrade_state_get '.target')
+	echo "Platform: $current -> $target"
+	if [[ $(upgrade_state_get '.types | length') == "0" ]]; then
+		echo "System types: nothing to upgrade."
+	else
+		echo "System types:"
+		local type from to systems
+		while IFS=$'\t' read -r type from to; do
+			[[ -n $type ]] || continue
+			systems=$(upgrade_systems_of_type "$type" | tr '\n' ' ')
+			echo "  $type: $from -> $to  (systems: ${systems:-none in wiring})"
+		done < <(upgrade_state_get '.types | to_entries[] | [.key, .value.from, .value.to] | @tsv')
+	fi
+	local done_count running
+	done_count=$(upgrade_state_get '.done | length'); running=$(upgrade_state_get '.running')
+	if [[ $(upgrade_state_get '.phase') != "planned" ]]; then
+		echo "Progress: phase $(upgrade_state_get '.phase'), $done_count step(s) done${running:+, interrupted step: $running}"
+		[[ $done_count == "0" ]] || upgrade_state_get '.done[]' | sed 's/^/  done: /'
+		[[ $(upgrade_state_get '.manual | length') == "0" ]] || upgrade_state_get '.manual[]' | sed 's/^/  manual: /'
+		if [[ $(upgrade_state_get '.steps | type') == "array" ]]; then
+			upgrade_state_get '(.done) as $d | .steps[] | select(.id as $i | $d | index($i) | not) | .id' | sed 's/^/  to do: /'
+		fi
+	fi
+	[[ $(upgrade_state_get '.phase') == "planned" ]] || return 0
+	echo "Steps: preflight (build, compile the migrations, package every deployment), write versions.json,"
+	echo "       fetch; then per changed component (interface, model, system types, in that order) its"
+	echo "       transformation where the new bundle ships one for the old version (upgrade/<old version>),"
+	echo "       and the pretty printer on each of its directories; build, compile the migrations, package"
+	echo "       every deployment. The report lists what is left by hand and the RELEASE.md of every changed"
+	echo "       component."
+}
+
+function upgrade_check_fetched {
+	# versions.json must be the versions fetched last: a hand edit would make the plan start from
+	# versions the project was never built with
+	local fetched="$SCRIPTDIR/.alan/.versions-fetched.json"
+	[[ -f $fetched ]] || upgrade_fail "No record of the last fetch (.alan/.versions-fetched.json); run ./alan fetch with the current versions.json first."
+	if [[ $(upgrade_jq -S -c '.' "$fetched") != $(upgrade_jq -S -c '.' "$INSTALL_ROOT/versions.json") ]]; then
+		upgrade_fail "versions.json differs from the versions fetched last (.alan/.versions-fetched.json). Restore versions.json to those versions (or run ./alan fetch for the versions it names) and let ./alan upgrade change it."
+	fi
+}
+
+function upgrade_fetch_restart {
+	# upgrade_fetch_restart <kind> [<arguments>]: run ./alan fetch. When it replaced this script, the
+	# command starts again in the new one with <arguments> (once per kind: refresh, fetch); otherwise
+	# the fetch's exit status is returned.
+	local kind=$1 before after status=0; shift
+	[[ ! -e "$INSTALL_ROOT/offline" ]] || upgrade_fail "The project is in offline mode (an 'offline' file) and the upgrade needs to fetch; remove the file, then run the command again."
+	before=$(cksum < "$SCRIPTDIR/alan")
+	if [[ -n $UPGRADE_FETCH_COMMAND ]]; then
+		ALAN_UPGRADE_FETCH=1 "$UPGRADE_FETCH_COMMAND" || status=$?
+	else
+		ALAN_UPGRADE_FETCH=1 "$SCRIPTDIR/alan" fetch || status=$?
+	fi
+	after=$(cksum < "$SCRIPTDIR/alan")
+	[[ $before != "$after" ]] || return "$status"
+	[[ ${ALAN_UPGRADE_RESTARTED:-} != "$kind" ]] || upgrade_fail "The fetch replaced ./alan again after a restart; run ./alan fetch, then run ./alan upgrade."
+	grep -q '^function upgrade_main' "$SCRIPTDIR/alan" \
+		|| upgrade_fail "The fetched ./alan has no upgrade command, so this platform version cannot be upgraded with ./alan upgrade."
+	echo "./alan was updated; the upgrade continues with the updated script."
+	upgrade_cleanup
+	ALAN_UPGRADE_RESTARTED=$kind exec "$SCRIPTDIR/alan" upgrade "$@"
+}
+
+function upgrade_refresh {
+	# fetch the latest builds of the current versions: the bundles, and this script with the newest
+	# upgrade procedure; a replaced script runs the same command again
+	upgrade_check_fetched
+	echo "Fetching the latest builds of the current versions..."
+	upgrade_fetch_restart refresh "${UP_ARGS[@]}" || upgrade_fail "The fetch failed (exit $?); fix the cause, then run the same ./alan upgrade command again."
+	upgrade_check_fetched
+}
+
+function upgrade_package_deployments {
+	# upgrade_package_deployments <then>: package every deployment; the first one that fails stops the
+	# upgrade with its command and <then>. A deployment packages on its own, so the others can be checked
+	# with the same command before the upgrade runs again.
+	local then=$1 d
+	for d in "$INSTALL_ROOT"/deployments/*/; do
+		[[ -f "$d/deployment.alan" ]] || continue
+		d=$(basename "${d%/}")
+		( cd "$INSTALL_ROOT" && upgrade_run_logged "$SCRIPTDIR/alan" package dist/project.pkg "deployments/$d" ) \
+			|| upgrade_fail "./alan package dist/project.pkg deployments/$d $then."
+	done
+}
+
+function upgrade_preflight {
+	upgrade_check_fetched
+	echo "Preflight: the project must build and package with its current versions..."
+	: > "$UPGRADE_LOG"
+	upgrade_log_time "preflight"
+	( cd "$INSTALL_ROOT" && upgrade_run_logged "$SCRIPTDIR/alan" b ) || upgrade_fail "The project does not build before the upgrade; fix that first."
+	if [[ -d "$INSTALL_ROOT/migrations" ]]; then
+		( cd "$INSTALL_ROOT" && upgrade_run_logged "$SCRIPTDIR/alan" b -C migrations ) || upgrade_fail "The migrations do not build before the upgrade; fix that first."
+	fi
+	upgrade_package_deployments "fails before the upgrade; fix that first, and check the other deployments with the same command"
+}
+
+function upgrade_prepare_versions {
+	# compute the new versions.json and record it, with the old one, the model and interface versions
+	# and the systems of the wiring, in the plan before anything changes
+	local project_versions="$INSTALL_ROOT/versions.json" platform="$SCRIPTDIR/.alan/devenv/platform/platform.json"
+	local target model_from="" interface_from="" systems after
+	target=$(upgrade_state_get '.target')
+	if [[ -f $platform ]]; then
+		model_from=$(upgrade_jq -r '.model // empty' "$platform")
+		interface_from=$(upgrade_jq -r '.interface // empty' "$platform")
+	fi
+	if [[ $(upgrade_state_get '.current') != "$target" ]]; then
+		[[ -n $model_from ]] || upgrade_fail ".alan/devenv/platform/platform.json is missing or names no model version; run ./alan fetch first so the model version before the upgrade is known."
+		upgrade_is_id "$model_from" || upgrade_fail "Unexpected characters in the model version $model_from."
+		[[ -z $interface_from ]] || upgrade_is_id "$interface_from" || upgrade_fail "Unexpected characters in the interface version $interface_from."
+	fi
+	systems=$(upgrade_wiring_systems) || upgrade_fail "Cannot read the systems of the wiring."
+	after=$(upgrade_jq -c --arg v "$target" --argjson types "$(upgrade_state_get -c '.types')" \
+		'."platform version" = $v | reduce ($types | to_entries[]) as $e (.; ."system types"[$e.key].version = $e.value.to)' \
+		"$project_versions") || upgrade_fail "Cannot prepare versions.json."
+	# the exact old versions.json, for the report and --abort
+	cp "$project_versions" "$UPGRADE_DIR/versions.before.json" || upgrade_fail "Cannot copy versions.json."
+	# leftovers of an earlier upgrade; upgrade_fetch moves the old devenv here
+	rm -rf "$UPGRADE_OLD_DEVENV" "$UPGRADE_LINKS"
+	upgrade_state_set '.phase = "prepared" | ."model from" = $m | ."interface from" = $i | .systems = $s | .before = $b[0] | .after = $a' \
+		--arg m "$model_from" --arg i "$interface_from" --argjson s "$systems" --slurpfile b "$project_versions" --argjson a "$after"
+}
+
+function upgrade_versions_are {
+	# upgrade_versions_are before|after: versions.json equals that manifest of the plan
+	[[ $(upgrade_jq -S -c '.' "$INSTALL_ROOT/versions.json") == $(upgrade_state_get -S -c ".$1") ]]
+}
+
+function upgrade_write_manifest {
+	# upgrade_write_manifest before|after <file>: write that manifest of the plan through a temporary
+	# file beside <file>; "before" is the exact old versions.json
+	local tmp="$2.alan-upgrade.tmp"
+	if [[ $1 == "before" ]]; then
+		cp "$UPGRADE_DIR/versions.before.json" "$tmp" || upgrade_fail "Cannot write $2."
+	else
+		upgrade_state_get --tab ".$1" > "$tmp" || upgrade_fail "Cannot write $2."
+	fi
+	mv -f "$tmp" "$2" || upgrade_fail "Cannot write $2."
+}
+
+function upgrade_install_versions {
+	if upgrade_versions_are after; then
+		:
+	elif upgrade_versions_are before; then
+		upgrade_write_manifest after "$INSTALL_ROOT/versions.json"
+		echo "versions.json written."
+	else
+		upgrade_fail "versions.json matches neither the versions before the upgrade nor the planned ones; keep .alan/upgrade and reconcile versions.json with the plan (.before and .after in .alan/upgrade/state.json) before continuing."
+	fi
+	upgrade_state_set '.phase = "fetch"'
+}
+
+function upgrade_fetch {
+	local c platform="$SCRIPTDIR/.alan/devenv/platform/platform.json" build="$SCRIPTDIR/.alan/devenv/build"
+	# The old version's devenv stays for the transformations. Moved only while the old versions are
+	# the fetched ones: a run resumed after the fetch replaced this script must not move the new devenv.
+	# Without .alan/.cache the fetch installs every bundle, also those whose build did not change; it
+	# goes first, so that an interruption before the move repeats both.
+	if [[ ! -d $UPGRADE_OLD_DEVENV && -d "$SCRIPTDIR/.alan/devenv" ]] \
+		&& [[ $(upgrade_jq -S -c '.' "$SCRIPTDIR/.alan/.versions-fetched.json" 2>/dev/null) == $(upgrade_state_get -S -c '.before') ]]; then
+		rm -rf "$SCRIPTDIR/.alan/.cache" || upgrade_fail "Cannot delete .alan/.cache."
+		mv "$SCRIPTDIR/.alan/devenv" "$UPGRADE_OLD_DEVENV" || upgrade_fail "Cannot move .alan/devenv to .alan/upgrade/devenv.before."
+	fi
+	echo "Fetching the bundles..."
+	upgrade_fetch_restart fetch || upgrade_fail "The fetch failed (exit $?); fix the cause, then run ./alan upgrade again."
+	[[ -f "$SCRIPTDIR/.alan/.versions-fetched.json" ]] || upgrade_fail "The fetch did not record the fetched versions; run ./alan upgrade again."
+	[[ $(upgrade_jq -S -c '.' "$SCRIPTDIR/.alan/.versions-fetched.json") == $(upgrade_jq -S -c '.' "$INSTALL_ROOT/versions.json") ]] \
+		|| upgrade_fail "The fetched versions differ from versions.json; run ./alan upgrade again."
+	for c in model interface; do
+		if [[ -n $(upgrade_state_get --arg k "$c from" '.[$k] // ""') ]]; then
+			[[ -n $(upgrade_jq -r --arg c "$c" '.[$c] // empty' "$platform" 2>/dev/null) ]] \
+				|| upgrade_fail "The fetched platform names no $c version (.alan/devenv/platform/platform.json); run ./alan upgrade again."
+		fi
+	done
+	# the old build outputs for the pretty printer, copied aside first so that a partial copy is never used
+	if [[ -d "$UPGRADE_OLD_DEVENV/build" && ! -d $build ]]; then
+		{ rm -rf "$build.tmp" && cp -R "$UPGRADE_OLD_DEVENV/build" "$build.tmp" && mv "$build.tmp" "$build"; } \
+			|| upgrade_fail "Cannot copy the previous build outputs to .alan/devenv/build."
+		echo "Restored the previous build outputs for the pretty printer."
+	fi
+	# planned here, so that a missing bundle or tool stops the run in this phase and the next run fetches again
+	upgrade_plan_steps
+	upgrade_state_set '.phase = "scripts"'
+}
+
+function upgrade_bundle_dir {
+	# upgrade_bundle_dir <component>: the fetched bundle of the model, the interface or a system type
+	case $1 in
+		model | interface) echo "$SCRIPTDIR/.alan/devenv/platform/if-types/$1" ;;
+		*) echo "$SCRIPTDIR/.alan/devenv/system-types/$1" ;;
+	esac
+}
+
+function upgrade_executable {
+	# upgrade_executable <path>: the path, or the path with .exe when only that exists (Windows bundles)
+	if [[ -f $1 ]]; then echo "$1"; elif [[ -f "$1.exe" ]]; then echo "$1.exe"; else return 1; fi
+}
+
+function upgrade_add_step {
+	# upgrade_add_step <kind> <id> <dir> <command...>: append a step on <dir> to UP_STEPS. Paths under
+	# the project are stored relative to it, since every step runs from the project root.
+	local kind=$1 id=$2 dir=$3 cmd part; shift 3
+	cmd=$(for part in "$@"; do printf '%s\n' "${part#"$INSTALL_ROOT/"}"; done | upgrade_jq -R . | upgrade_jq -s -c .) \
+		|| upgrade_fail "Cannot plan step $id."
+	UP_STEPS=$(upgrade_jq -c --arg k "$kind" --arg id "$id" --arg d "$dir" --argjson c "$cmd" '. + [{ id: $id, kind: $k, dir: $d, cmd: $c }]' <<< "$UP_STEPS") \
+		|| upgrade_fail "Cannot plan step $id."
+}
+
+function upgrade_plan_component {
+	# upgrade_plan_component <component> <from> <to> <language package> <dir...>: the transform steps
+	# (when the bundle ships upgrade/<from>) and the pretty steps of one component, per directory
+	# relative to the project root. No upgrade/<from> makes a manual item.
+	local component=$1 from=$2 to=$3 language=$4; shift 4
+	[[ $# -gt 0 ]] || return 0
+	local bundle transform="" adapter engine package dir
+	bundle=$(upgrade_bundle_dir "$component")
+	[[ -d $bundle ]] || upgrade_fail "The fetched bundle of $component is missing (${bundle#"$SCRIPTDIR/"}); run ./alan upgrade again."
+	adapter="$bundle/upgrade/upgrade.sh"
+	if [[ -f "$bundle/RELEASE.md" ]] && grep -q 'Check by hand' "$bundle/RELEASE.md"; then
+		upgrade_manual "$component $from -> $to: its RELEASE.md lists what to check by hand (\"Check by hand\"); the build does not report those."
+	fi
+	package="$bundle/upgrade/$from/package"
+	if [[ -d "$bundle/upgrade/$from" ]]; then
+		if [[ -f $adapter ]]; then
+			transform=adapter
+		elif [[ -f $package ]]; then
+			engine=$(upgrade_executable "$bundle/upgrade/template-engine") \
+				|| upgrade_fail "$component: the bundle ships upgrade/$from/package but no upgrade/template-engine."
+			transform=engine
+		else
+			upgrade_manual "$component $from -> $to: upgrade/$from in the bundle has no package; upgrade by hand following its RELEASE.md."
+		fi
+	else
+		upgrade_manual "$component $from -> $to: no transformation shipped for $from, only formatted; follow its RELEASE.md and check the build."
+	fi
+	for dir in "$@"; do
+		upgrade_linked_files "$component" "$dir" && continue
+		case $transform in
+			adapter) upgrade_add_step transform "transform $component $dir" "$dir" bash "$adapter" "$from" "$dir" ;;
+			engine) upgrade_add_step transform "transform $component $dir" "$dir" "$engine" "$package" "$dir" "$dir" -- ;;
+		esac
+		upgrade_plan_pretty "$component" "$language" "$dir"
+	done
+}
+
+function upgrade_linked_files {
+	# upgrade_linked_files <component> <dir>: a manual item for every .alan file of <dir> that exists only
+	# as a link; fails when there is none. The upgrade leaves such a directory alone, as a transformation
+	# in place would put a real file beside the link, so the item says where the link leads.
+	local component=$1 dir=$2 link target found=1
+	while IFS= read -r -d '' link; do
+		found=0
+		target=$(head -n 1 "$link" | tr -d '\r') || upgrade_fail "Cannot read ${link#"$INSTALL_ROOT/"}."
+		upgrade_manual "$component: $dir/$(basename "${link%.link}") is a link to $target (relative to $dir), and the upgrade leaves a file behind a link alone: $dir was neither converted nor formatted. If no step of this upgrade converts $target, convert it by hand following the RELEASE.md of $component."
+	done < <(find "$INSTALL_ROOT/$dir" -maxdepth 1 -name '*.alan.link' -type f -print0 2> /dev/null)
+	return $found
+}
+
+function upgrade_plan_pretty {
+	# upgrade_plan_pretty <component> <language package> <dir>: a pretty step, always with
+	# --allow-unresolved so that a project with semantic errors is still formatted, and with
+	# --format vscode so that its log holds plain one-line diagnostics
+	local component=$1 language=$2 dir=$3 printer
+	printer=$(upgrade_executable "$SCRIPTDIR/.alan/devenv/platform/project-compiler/tools/pretty-printer") \
+		|| upgrade_fail "The platform has no project-compiler/tools/pretty-printer."
+	if [[ -f $language ]]; then
+		upgrade_add_step pretty "pretty $component $dir" "$dir" "$printer" "$language" --format vscode --allow-unresolved -C "$dir"
+	else
+		upgrade_manual "$component $dir: not formatted, as the bundle has no language package."
+	fi
+}
+
+function upgrade_plan_steps {
+	# the ordered steps of the scripts phase, saved once so that a resumed run follows the same list:
+	# interface, model, system types, then the datastore migrations, so that every grammar a step
+	# parses (the migration language embeds the model grammar) is already converted
+	local platform="$SCRIPTDIR/.alan/devenv/platform/platform.json" c from to dir name type migrations=""
+	local components="[]" dirs
+	UP_STEPS="[]"
+	for c in interface model; do
+		from=$(upgrade_state_get --arg k "$c from" '.[$k] // ""')
+		to=$(upgrade_jq -r --arg c "$c" '.[$c] // empty' "$platform" 2>/dev/null)
+		[[ -n $to && $from != "$to" ]] || continue
+		upgrade_is_id "$to" || upgrade_fail "Unexpected characters in the new $c version $to."
+		dirs=()
+		if [[ $c == "interface" ]]; then
+			for dir in "$INSTALL_ROOT"/interfaces/*/; do
+				[[ -f "$dir/interface.alan" || -f "$dir/interface.alan.link" ]] && dirs+=("interfaces/$(basename "$dir")")
+			done
+		else
+			for dir in "$INSTALL_ROOT"/models/*/ "$INSTALL_ROOT"/migrations/*/models/source/; do
+				[[ -f "$dir/application.alan" || -f "$dir/application.alan.link" ]] || continue
+				dir=${dir%/}; dirs+=("${dir#"$INSTALL_ROOT/"}")
+			done
+			migrations=1
+		fi
+		if [[ -z $from ]]; then
+			# only the interface version may be unknown (prepare requires the model's)
+			[[ ${#dirs[@]} -eq 0 ]] || upgrade_manual "$c -> $to: the version before the upgrade is unknown (platform.json named none), so ${dirs[*]} were neither converted nor formatted; follow its RELEASE.md."
+			continue
+		fi
+		components=$(upgrade_jq -c --arg c "$c" --arg f "$from" --arg t "$to" '. + [{ name: $c, from: $f, to: $t }]' <<< "$components")
+		upgrade_plan_component "$c" "$from" "$to" "$(upgrade_bundle_dir "$c")/language" "${dirs[@]}"
+	done
+	while IFS=$'\t' read -r type from to; do
+		[[ -n $type ]] || continue
+		components=$(upgrade_jq -c --arg c "$type" --arg f "$from" --arg t "$to" '. + [{ name: $c, from: $f, to: $t }]' <<< "$components")
+		dirs=()
+		while IFS= read -r name; do
+			[[ -n $name ]] && dirs+=("systems/$name")
+		done < <(upgrade_systems_of_type "$type")
+		upgrade_plan_component "$type" "$from" "$to" "$(upgrade_bundle_dir "$type")/language" "${dirs[@]}"
+		[[ $type == "datastore" ]] && migrations=1
+	done < <(upgrade_state_get '.types | to_entries[] | [.key, .value.from, .value.to] | @tsv')
+	if [[ -n $migrations && -d "$INSTALL_ROOT/migrations" ]]; then
+		for dir in "$INSTALL_ROOT"/migrations/*/; do
+			dir="migrations/$(basename "$dir")"
+			upgrade_linked_files datastore "$dir" && continue
+			[[ -f "$INSTALL_ROOT/$dir/migration.alan" ]] || continue
+			upgrade_plan_pretty migration "$(upgrade_bundle_dir datastore)/migration/language" "$dir"
+		done
+	fi
+	# a transformation reads the old devenv; a fetch outside the upgrade (before the move) leaves none
+	if upgrade_jq -e 'any(.[]; .kind == "transform")' <<< "$UP_STEPS" > /dev/null && [[ ! -d $UPGRADE_OLD_DEVENV ]]; then
+		upgrade_fail "The devenv of the old versions (.alan/upgrade/devenv.before) is missing, so no transformation can read what the project was built with; a fetch outside the upgrade replaced it. Run ./alan upgrade --abort and start again."
+	fi
+	upgrade_state_set '.steps = $s | .components = $c' --argjson s "$UP_STEPS" --argjson c "$components"
+}
+
+function upgrade_list_links {
+	# upgrade_list_links <dir> <file>: the link files under <dir>, NUL-separated, in <file>
+	find "$1" -name '*.link' -type f -print0 > "$2" || upgrade_fail "Cannot list the link files under ${1#"$INSTALL_ROOT/"}."
+}
+
+function upgrade_write_link {
+	# upgrade_write_link <link> <content>: replace the content through a temporary file beside the
+	# link, so an interruption leaves either the old or the new content
+	local tmp="$1.alan-upgrade.tmp"
+	{ rm -f "$tmp" && printf '%s' "$2" > "$tmp" && mv -f "$tmp" "$1"; } || upgrade_fail "Cannot write ${1#"$INSTALL_ROOT/"}."
+}
+
+function upgrade_links_to_old {
+	# upgrade_links_to_old <dir>: point the link files under <dir> that lead into .alan/devenv at the
+	# same path in the old devenv, when that path exists there. Originals are kept in
+	# .alan/upgrade/links/<dir>; a retried step starts from those, not from what an interrupted run
+	# left in the link.
+	local dir=$1 list="$UPGRADE_DIR/links.list" link content old target saved
+	[[ -n $dir && -d $UPGRADE_OLD_DEVENV && -d "$INSTALL_ROOT/$dir" ]] || return 0
+	upgrade_list_links "$INSTALL_ROOT/$dir" "$list"
+	while IFS= read -r -d '' link; do
+		saved="$UPGRADE_LINKS/${link#"$INSTALL_ROOT/"}"
+		content=""
+		if [[ -f $saved ]]; then
+			IFS= read -r -d '' content < "$saved" || true
+		else
+			IFS= read -r -d '' content < "$link" || true
+		fi
+		[[ $content == *".alan/devenv/"* ]] || continue
+		old=${content/.alan\/devenv\//.alan\/upgrade\/devenv.before\/}
+		target=${old%%[$'\r\n']*}
+		case $target in
+			/* | [A-Za-z]:*) ;;
+			*) target="$(dirname "$link")/$target" ;;
+		esac
+		[[ -e $target ]] || continue
+		if [[ ! -f $saved ]]; then
+			{ mkdir -p "$(dirname "$saved")" && cp -p "$link" "$saved.tmp" && mv -f "$saved.tmp" "$saved"; } \
+				|| upgrade_fail "Cannot keep a copy of ${link#"$INSTALL_ROOT/"}."
+		fi
+		upgrade_write_link "$link" "$old"
+	done < "$list"
+}
+
+function upgrade_links_restore {
+	# upgrade_links_restore <dir> success|failure: undo upgrade_links_to_old under <dir>. After a
+	# failure every kept original comes back, also for a link the command removed, so that restoring
+	# the directory and retrying starts from the project's own links. After success a link still as it
+	# was pointed gets its original back, while a link the command changed keeps the change and one it
+	# removed stays removed. Either way no link under <dir> leads into the old devenv afterwards, also
+	# one the command created.
+	local dir=$1 outcome=$2 list="$UPGRADE_DIR/links.list" saved link original content
+	[[ -n $dir ]] || return 0
+	if [[ -d "$UPGRADE_LINKS/$dir" ]]; then
+		find "$UPGRADE_LINKS/$dir" -type f ! -name '*.tmp' -print0 > "$list" || upgrade_fail "Cannot list the kept links of $dir."
+		while IFS= read -r -d '' saved; do
+			link="$INSTALL_ROOT/${saved#"$UPGRADE_LINKS/"}"
+			original=""
+			IFS= read -r -d '' original < "$saved" || true
+			if [[ $outcome == "failure" ]]; then
+				mkdir -p "$(dirname "$link")" || upgrade_fail "Cannot recreate the directory of ${link#"$INSTALL_ROOT/"}."
+				upgrade_write_link "$link" "$original"
+			elif [[ -f $link ]]; then
+				content=""
+				IFS= read -r -d '' content < "$link" || true
+				if [[ $content == "${original/.alan\/devenv\//.alan\/upgrade\/devenv.before\/}" ]]; then
+					upgrade_write_link "$link" "$original"
+				fi
+			fi
+		done < "$list"
+	fi
+	if [[ -d "$INSTALL_ROOT/$dir" ]]; then
+		upgrade_list_links "$INSTALL_ROOT/$dir" "$list"
+		while IFS= read -r -d '' link; do
+			content=""
+			IFS= read -r -d '' content < "$link" || true
+			[[ $content == *".alan/upgrade/devenv.before/"* ]] || continue
+			upgrade_write_link "$link" "${content//.alan\/upgrade\/devenv.before\//.alan\/devenv\/}"
+		done < "$list"
+		find "$INSTALL_ROOT/$dir" -name '*.link.alan-upgrade.tmp' -type f -exec rm -f {} + || true
+	fi
+	rm -rf "${UPGRADE_LINKS:?}/$dir"
+}
+
+function upgrade_step {
+	# upgrade_step <step id> <kind> <dir> <command...>: journal, run, mark done. While a transform
+	# step runs, the links under <dir> lead into the old devenv. A pretty step's output goes to the
+	# log only: mid-upgrade it is full of semantic errors that the build reports anyway, and with
+	# --allow-unresolved the printer exits 0 on those and on parser errors alike.
+	local step=$1 kind=$2 dir=$3 status=0; shift 3
+	if upgrade_state_get -e --arg s "$step" '.done | index($s) != null' > /dev/null; then
+		echo "  $step: done in an earlier run"
+		return 0
+	fi
+	upgrade_state_set '.running = $s' --arg s "$step"
+	echo "  $step"
+	if [[ $kind == "transform" ]]; then
+		upgrade_links_to_old "$dir"
+		( cd "$INSTALL_ROOT" && upgrade_run_logged "$@" ) || status=$?
+		if [[ $status -ne 0 ]]; then
+			upgrade_links_restore "$dir" failure
+			upgrade_fail "Step '$step' failed (exit $status); see the output above. Restore $dir, then run ./alan upgrade --retry-interrupted."
+		fi
+		upgrade_links_restore "$dir" success
+	else
+		( cd "$INSTALL_ROOT" && "$@" >> "$UPGRADE_LOG" 2>&1 ) || status=$?
+		[[ $status -eq 0 ]] || upgrade_fail "Step '$step' failed (exit $status); its output is in .alan/upgrade/upgrade.log. Run ./alan upgrade to repeat it."
+	fi
+	upgrade_state_set '.running = "" | .done += [$s]' --arg s "$step"
+}
+
+function upgrade_run_scripts {
+	# an interrupted transform step may have changed files, so it needs the restore and
+	# --retry-interrupted; an interrupted pretty step is repeated (the printer writes whole files)
+	local running count i id kind dir cmd part
+	running=$(upgrade_state_get '.running')
+	if [[ -n $running && -z $UP_RETRY ]] \
+		&& [[ $(upgrade_state_get --arg r "$running" 'first(.steps[] | select(.id == $r) | .kind) // ""') == "transform" ]]; then
+		upgrade_fail "Step '$running' was interrupted in the previous run and may have changed files under its directory. Restore that directory, then run ./alan upgrade --retry-interrupted."
+	fi
+	echo "Running the transformations and the pretty printer..."
+	count=$(upgrade_state_get '.steps | length')
+	for (( i = 0; i < count; i++ )); do
+		IFS=$'\t' read -r id kind dir < <(upgrade_state_get --argjson i "$i" '.steps[$i] | [.id, .kind, .dir] | @tsv')
+		cmd=()
+		while IFS= read -r part; do cmd+=("$part"); done < <(upgrade_state_get --argjson i "$i" '.steps[$i].cmd[]')
+		upgrade_step "$id" "$kind" "$dir" "${cmd[@]}"
+	done
+	if [[ $(upgrade_state_get '.manual | length') != "0" ]]; then
+		upgrade_state_get '.manual[]' | sed 's/^/  manual: /'
+	fi
+	upgrade_state_set '.phase = "build"'
+}
+
+function upgrade_build {
+	echo "Building, errors only (./alan b shows the warnings; log: .alan/upgrade/upgrade.log)..."
+	( cd "$INSTALL_ROOT" && upgrade_run_logged "$SCRIPTDIR/alan" b ) || upgrade_fail "./alan b failed; fix the errors (topmost first; ./alan upgrade --dry-run lists what is left by hand), then run ./alan upgrade again."
+	if [[ -d "$INSTALL_ROOT/migrations" ]]; then
+		( cd "$INSTALL_ROOT" && upgrade_run_logged "$SCRIPTDIR/alan" b -C migrations ) || upgrade_fail "./alan b -C migrations failed; fix the errors, check every deployment with ./alan package dist/project.pkg deployments/<name>, then run ./alan upgrade again."
+	fi
+	upgrade_package_deployments "failed; fix it, check the other deployments with the same command, then run ./alan upgrade again"
+}
+
+function upgrade_components_report {
+	# one line per changed component: its versions, whether a transformation ran, its release notes
+	local name from to treatment notes
+	while IFS=$'\t' read -r name from to; do
+		[[ -n $name ]] || continue
+		if upgrade_state_get -e --arg p "transform $name " '.steps // [] | any(.id | startswith($p))' > /dev/null; then
+			treatment="transformation upgrade/$from"
+		elif upgrade_state_get -e --arg p "pretty $name " '.steps // [] | any(.id | startswith($p))' > /dev/null; then
+			treatment="no transformation, formatted only"
+		else
+			treatment="no directory of it in this project"
+		fi
+		notes="$(upgrade_bundle_dir "$name")/RELEASE.md"
+		if [[ -f $notes ]]; then notes=${notes#"$SCRIPTDIR/"}; else notes="(the bundle ships no RELEASE.md)"; fi
+		echo "  $name: $from -> $to; $treatment; release notes: $notes"
+	done < <(upgrade_state_get '.components // [] | .[] | [.name, .from, .to] | @tsv')
+	# the build environment changes the rules of wiring and deployments with the platform
+	if [[ $(upgrade_state_get '.mode') == "platform" && -f "$SCRIPTDIR/.alan/devenv/platform/project-build-environment/RELEASE.md" ]]; then
+		echo "  project-build-environment (wiring, deployments): release notes: .alan/devenv/platform/project-build-environment/RELEASE.md"
+	fi
+}
+
+function upgrade_review_line {
+	# the closing line of the report: the directories an upgrade changes
+	echo "Review the changes under systems/, migrations/, models/, interfaces/ and deployments/ before you keep them."
+}
+
+function upgrade_report {
+	# the report to the terminal and the log; the plan and the old devenv go only after it is written
+	local target versions components
+	target=$(upgrade_state_get '.target')
+	versions=$(upgrade_jq -r --argjson a "$(cat "$UPGRADE_DIR/versions.before.json")" --argjson b "$(cat "$INSTALL_ROOT/versions.json")" -n \
+		'"  platform version: \($a."platform version") -> \($b."platform version")",
+		 ($b."system types" | to_entries[] | select(.value.version != $a."system types"[.key].version) | "  \(.key): \($a."system types"[.key].version) -> \(.value.version)")') \
+		|| upgrade_fail "Cannot compare versions.json with the one before the upgrade."
+	components=$(upgrade_components_report) || upgrade_fail "Cannot list the changed components."
+	{
+		echo
+		echo "Upgrade to $target complete."
+		echo "versions.json:"
+		printf '%s\n' "$versions"
+		echo "Changed components:"
+		printf '%s\n' "$components"
+		if [[ $(upgrade_state_get '.manual | length') != "0" ]]; then
+			echo "Manual items of this upgrade; the build passes, but it does not check all of them, so make sure each was done:"
+			upgrade_state_get '.manual[]' | sed 's/^/  /'
+		fi
+		upgrade_review_line
+	} | tee -a "$UPGRADE_LOG"
+	[[ ${PIPESTATUS[1]} -eq 0 ]] || upgrade_fail "Cannot write the report to .alan/upgrade/upgrade.log."
+	rm -rf "$UPGRADE_OLD_DEVENV" "$UPGRADE_LINKS" "$UPGRADE_DIR/versions.before.json" "$UPGRADE_DIR/links.list"
+	rm -f "$UPGRADE_STATE"
+}
+
+function upgrade_prompt {
+	local target current running
+	target=$(upgrade_state_get '.target'); current=$(upgrade_state_get '.current')
+	echo "You are working in an Alan platform project at $(basename "$INSTALL_ROOT")."
+	if [[ $current == "$target" ]]; then
+		echo "Its system types are being upgraded on platform $target with ./alan upgrade."
+	else
+		echo "It is being upgraded from platform $current to $target with ./alan upgrade."
+	fi
+	echo "Changed system types (old -> new, systems):"
+	local type from to
+	while IFS=$'\t' read -r type from to; do
+		[[ -n $type ]] || continue
+		echo "- $type: $from -> $to; systems: $(upgrade_systems_of_type "$type" | tr '\n' ' ')"
+	done < <(upgrade_state_get '.types | to_entries[] | [.key, .value.from, .value.to] | @tsv')
+	if [[ -f $UPGRADE_STATE ]]; then
+		echo "The upgrade stopped in phase '$(upgrade_state_get '.phase')'. Finish it: fix the cause, then run ./alan upgrade again."
+		running=$(upgrade_state_get '.running')
+		if [[ -n $running ]]; then
+			if [[ $running == "transform "* ]]; then
+				echo "Interrupted step: $running. It may have changed files: restore its directory, then run ./alan upgrade --retry-interrupted."
+			else
+				echo "Interrupted step: $running. ./alan upgrade repeats it."
+			fi
+		fi
+		[[ $(upgrade_state_get '.manual | length') == "0" ]] || { echo "Left to do by hand:"; upgrade_state_get '.manual[]' | sed 's/^/- /'; }
+		if [[ $(upgrade_state_get '.components | type') == "array" ]]; then
+			echo "Changed components; read the RELEASE.md of each before you change anything:"
+			upgrade_components_report
+		fi
+		echo "The complete output of the upgrade is in .alan/upgrade/upgrade.log; read it, topmost error first."
+	else
+		echo "The upgrade has not started; this prompt describes the plan."
+		echo
+		echo "Release notes of platform $target:"
+		upgrade_platform_notes "$target"
+	fi
+	echo
+	echo "Rules: read .alan/AGENTS.md first. Fix the topmost compiler error first and re-check; errors cascade."
+	echo "Never edit generated files, build-written .link files or anything under .alan/. Use the shipped"
+	echo "transformations (upgrade/ in each bundle under .alan/devenv/) and the grammar docs there rather than"
+	echo "guessing syntax. Verify with ./alan b, ./alan b -C migrations and ./alan package dist/project.pkg"
+	echo "deployments/<env>. Keep the application's behaviour: write each construct as its equivalent in the new"
+	echo "version, never drop functionality, data or checks to make the build pass, and invent no values (take"
+	echo "them from the old project or its old defaults); when a change cannot keep the behaviour, make the"
+	echo "smallest one and say so."
+	echo "Report what you changed."
+}
+
+function upgrade_abort {
+	# upgrade_abort <yes>: undo what the upgrade itself changed (link files pointed into the old devenv,
+	# the moved devenv with its fetch record, versions.json) and remove the plan; the log stays. Files
+	# that steps changed are listed, not restored: the upgrade keeps no copy of them. The plan moves to
+	# phase "aborting" first, so an interrupted abort is finished by running it again and is never
+	# continued as an upgrade.
+	local yes=$1 phase dirs answer saved link original list="$UPGRADE_DIR/links.list"
+	phase=$(upgrade_state_get '."aborted in" // .phase')
+	if [[ $phase != "planned" ]]; then
+		upgrade_versions_are after || upgrade_versions_are before \
+			|| upgrade_fail "versions.json matches neither the versions before the upgrade nor the planned ones; reconcile it with .before or .after in .alan/upgrade/state.json, then run ./alan upgrade --abort again."
+	fi
+	dirs=$(upgrade_state_get '.done as $d | .running as $r
+		| [.steps[]? | select(.id as $i | ($d | index($i)) != null or $i == $r) | .dir | select(. != "")] | unique | .[]')
+	echo "Aborting the upgrade to $(upgrade_state_get '.target') (phase: $phase)."
+	if [[ -z $yes ]]; then
+		read -r -p "Put back versions.json and .alan/devenv as before the upgrade and remove the plan? [y/N] " answer || true
+		[[ $answer == y || $answer == Y ]] || { echo "Not aborted."; exit 1; }
+	fi
+	upgrade_state_set '.phase = "aborting" | ."aborted in" = $p' --arg p "$phase"
+	if [[ -d $UPGRADE_LINKS ]]; then
+		find "$UPGRADE_LINKS" -type f ! -name '*.tmp' -print0 > "$list" || upgrade_fail "Cannot list the kept links."
+		while IFS= read -r -d '' saved; do
+			link="$INSTALL_ROOT/${saved#"$UPGRADE_LINKS/"}"
+			original=""
+			IFS= read -r -d '' original < "$saved" || true
+			mkdir -p "$(dirname "$link")" || upgrade_fail "Cannot recreate the directory of ${link#"$INSTALL_ROOT/"}."
+			upgrade_write_link "$link" "$original"
+		done < "$list"
+	fi
+	if [[ -d $UPGRADE_OLD_DEVENV ]]; then
+		# the fetch record first: an abort interrupted before the move then repeats the move
+		upgrade_write_manifest before "$SCRIPTDIR/.alan/.versions-fetched.json"
+		{ rm -rf "$SCRIPTDIR/.alan/devenv" "$SCRIPTDIR/.alan/.cache" && mv "$UPGRADE_OLD_DEVENV" "$SCRIPTDIR/.alan/devenv"; } \
+			|| upgrade_fail "Cannot move .alan/upgrade/devenv.before back to .alan/devenv."
+	fi
+	if [[ $phase != "planned" ]] && upgrade_versions_are after; then
+		upgrade_write_manifest before "$INSTALL_ROOT/versions.json"
+	fi
+	# the list before the plan goes: an interruption after the removal must not lose it
+	if [[ -n $dirs ]]; then
+		echo "Steps changed files under these directories; restore them from version control or a backup:"
+		printf '%s\n' "$dirs" | sed 's/^/  /'
+	fi
+	rm -rf "$UPGRADE_LINKS" "$UPGRADE_DIR/versions.before.json" "$list" || upgrade_fail "Cannot remove the plan's files."
+	rm -f "$UPGRADE_STATE" || upgrade_fail "Cannot remove .alan/upgrade/state.json."
+	echo "Upgrade aborted: versions.json, .alan/devenv and the fetch record are as before the upgrade."
+	echo "The log of the aborted upgrade stays in .alan/upgrade/upgrade.log."
+	echo "Run ./alan fetch (again when it asks) for the alan script and tools of these versions, then ./alan b."
+}
+
+function upgrade_continue {
+	# upgrade_continue [preflight done]: run the phases from the saved one to the end; each phase
+	# records the next one in the plan
+	local preflight_done=${1:-} phase
+	while :; do
+		phase=$(upgrade_state_get '.phase')
+		[[ $phase == planned ]] || upgrade_log_time "phase $phase"
+		case $phase in
+			planned) [[ -n $preflight_done ]] || upgrade_preflight; preflight_done=1; upgrade_prepare_versions ;;
+			prepared) upgrade_install_versions ;;
+			fetch) upgrade_fetch ;;
+			scripts) upgrade_run_scripts ;;
+			build) upgrade_build; break ;;
+			*) upgrade_fail "Unknown phase '$phase' in .alan/upgrade/state.json; keep the file and the project as they are and inspect them before deciding how to continue." ;;
+		esac
+	done
+	upgrade_log_time "report"
+	upgrade_report
+}
+
+function upgrade_main {
+	local mode="" arg="" dry_run="" yes="" notes="" prompt="" source_override="" abort=""
+	UP_ARGS=("$@")
+	UP_RETRY=""
+	trap upgrade_cleanup EXIT
+	# a signal waits for the running tool to end, so the lock is never released under it
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	trap 'exit 129' HUP
+	while [[ $# -gt 0 ]]; do
+		case $1 in
+			platform | system-type)
+				[[ -z $mode ]] || upgrade_fail "Give one of platform or system-type, not both."
+				mode=$1; shift
+				if [[ $# -gt 0 && $1 != -* && $1 != platform && $1 != system-type ]]; then arg=$1; shift; fi ;;
+			--dry-run) dry_run=1; shift ;;
+			--yes) yes=1; shift ;;
+			--notes) notes=1; shift ;;
+			--prompt) prompt=1; shift ;;
+			--retry-interrupted) UP_RETRY=1; shift ;;
+			--abort) abort=1; shift ;;
+			--source)
+				[[ $# -ge 2 && $2 != -* ]] || upgrade_fail "$1 needs a value."
+				source_override=$2; shift 2 ;;
+			--help | -h) upgrade_usage; exit 0 ;;
+			*) upgrade_usage >&2; upgrade_fail "Unknown argument $1." ;;
+		esac
+	done
+	if [[ -n $abort ]] && [[ -n $mode$dry_run$notes$prompt$UP_RETRY$source_override ]]; then
+		upgrade_fail "--abort takes no other arguments than --yes."
+	fi
+	[[ $mode != "system-type" || -n $arg ]] || upgrade_fail "./alan upgrade system-type needs a type name: ./alan upgrade system-type <type>."
+	[[ $mode != "platform" || -n $arg ]] || upgrade_fail "./alan upgrade platform needs the target platform version: ./alan upgrade platform <version>."
+	if [[ -n $source_override && $source_override != http://* && $source_override != https://* ]]; then
+		# a local source is saved as an absolute path, so a resume from another directory finds it
+		source_override=$(cd "$source_override" 2>/dev/null && pwd) || upgrade_fail "--source: no such directory."
+	fi
+	[[ -n $source_override ]] && UPGRADE_SOURCE=$source_override
+	[[ -d "$SCRIPTDIR/.alan/alan-tools" ]] || upgrade_fail "Run ./alan fetch first."
+	# every run that may change the project holds the lock from here on, before the state is read
+	if [[ -z $dry_run && -z $notes && -z $prompt ]]; then
+		upgrade_lock
+	fi
+
+	if [[ -n $abort ]]; then
+		[[ -f $UPGRADE_STATE ]] || upgrade_fail "No upgrade in progress to abort."
+		# whatever format the plan has: the abort needs only .phase, .before, .after, .steps, .done, .running
+		UP_STATE_JSON=$(upgrade_jq -c '.' "$UPGRADE_STATE") || upgrade_fail "Cannot read .alan/upgrade/state.json."
+		upgrade_abort "$yes"
+		exit 0
+	fi
+
+	if [[ -f $UPGRADE_STATE ]]; then
+		upgrade_load_state
+		[[ $(upgrade_state_get '.phase') != "aborting" ]] || upgrade_fail "An abort of this upgrade was interrupted; run ./alan upgrade --abort to finish it."
+		# the same mode and argument continue it; for platform also the saved target as argument
+		if [[ -n $mode ]] && { [[ $mode != "$(upgrade_state_get '.mode')" ]] \
+			|| { [[ $arg != "$(upgrade_state_get '.arg')" ]] && ! [[ $mode == "platform" && $arg == "$(upgrade_state_get '.target')" ]]; }; }; then
+			upgrade_fail "An upgrade to $(upgrade_state_get '.target') ($(upgrade_state_get '[.mode, .arg] | map(select(. != "")) | join(" ")')) is in progress; run ./alan upgrade to continue it, or ./alan upgrade --abort."
+		fi
+		[[ -z $source_override || $source_override == "$(upgrade_state_get '.source')" ]] || upgrade_fail "The upgrade in progress reads from $(upgrade_state_get '.source'); --source cannot change during an upgrade."
+		UPGRADE_SOURCE=$(upgrade_state_get '.source')
+		if [[ -n $notes ]]; then upgrade_platform_notes "$(upgrade_state_get '.target')"; exit 0; fi
+		if [[ -n $prompt ]]; then upgrade_prompt; exit 0; fi
+		if [[ -n $dry_run ]]; then upgrade_print_plan; exit 0; fi
+		case $(upgrade_state_get '.phase') in
+			planned | prepared) ;;
+			*) upgrade_versions_are after || upgrade_fail "versions.json no longer equals the planned versions; reconcile it with .after in .alan/upgrade/state.json, or run ./alan upgrade --abort." ;;
+		esac
+		echo "Resuming the upgrade to $(upgrade_state_get '.target') (phase: $(upgrade_state_get '.phase'))."
+		upgrade_continue
+		exit 0
+	fi
+
+	if [[ -n $notes && -z $mode ]]; then
+		upgrade_fail "No upgrade in progress; give platform <target> or system-type <type> for the release notes of a target."
+	fi
+	if [[ -z $mode && -n $prompt$dry_run ]]; then
+		# after a completed upgrade the plan is gone; its report stays at the end of the log
+		if [[ -f $UPGRADE_LOG ]] && grep -q '^Upgrade to .* complete\.$' "$UPGRADE_LOG"; then
+			upgrade_fail "No upgrade in progress; the report of the last one is at the end of .alan/upgrade/upgrade.log. Give platform <target> or system-type <type> to plan a new one."
+		fi
+		upgrade_fail "No upgrade in progress; give platform <target> or system-type <type> to plan one."
+	fi
+	[[ -n $mode ]] || { upgrade_usage >&2; exit 1; }
+	if [[ -n $notes ]]; then
+		# the release notes of the target, whether or not this project can upgrade to it
+		local nt
+		if [[ $mode == "platform" ]]; then
+			nt=$arg
+		else
+			nt=$(upgrade_jq -r '."platform version" // empty' "$INSTALL_ROOT/versions.json")
+		fi
+		upgrade_is_id "$nt" || upgrade_fail "No usable platform version to show notes for."
+		upgrade_platform_notes "$nt"
+		exit 0
+	fi
+	# an upgrade starts from the latest builds of its current versions; inspection modes change nothing
+	[[ -n $dry_run || -n $prompt ]] || upgrade_refresh
+	local work
+	upgrade_mktemp work
+	upgrade_resolve "$mode" "$arg" "$work"
+	if [[ -n $prompt ]]; then upgrade_prompt; exit 0; fi
+	if [[ $(upgrade_state_get '.types | length') == "0" && $(upgrade_state_get '.current') == "$(upgrade_state_get '.target')" ]]; then
+		if [[ $mode == "system-type" ]]; then
+			echo "System type $arg is already at the version published for platform $(upgrade_state_get '.target')."
+		else
+			echo "Platform $(upgrade_state_get '.target') and every system type in versions.json are at the published versions: already up to date."
+		fi
+		exit 0
+	fi
+	upgrade_print_plan
+	if [[ -n $dry_run ]]; then exit 0; fi
+	if [[ -z $yes ]]; then
+		local answer=""
+		read -r -p "Continue? [y/N] " answer || true
+		[[ $answer == y || $answer == Y ]] || { echo "Aborted."; exit 1; }
+	fi
+	upgrade_preflight
+	upgrade_save_state
+	upgrade_continue preflight-done
 }
 
 if [[ $(uname) == "Darwin" ]]; then
@@ -72,6 +1202,14 @@ else
 	PLATFORM="windows-x64"
 fi
 
+# A project fetched on Windows holds Windows tools in .alan. Run from WSL (bash in PowerShell may start it),
+# this script takes linux-x64 and would fetch Linux tools into the same .alan, so it stops first.
+if [[ $PLATFORM == "linux-x64" && -f "$SCRIPTDIR/.alan/alan-tools/fetch.exe" ]]; then
+	echo "This project was set up on Windows (.alan holds Windows tools), but ./alan runs on Linux, as in WSL." >&2
+	printf '%s\n' "Run it in Git Bash on Windows; from PowerShell: & 'C:\\Program Files\\Git\\bin\\bash.exe' -c './alan <command>'" >&2
+	exit 1
+fi
+
 case $1 in
 	--version)
 		echo "$VERSION"
@@ -80,16 +1218,18 @@ case $1 in
 
 	--help)
 		echo "Usage:"
-		echo "  alan (bootstrap|build|package|connect|script|upgrade) [options]"
+		echo "  alan (init|bootstrap|build|package|connect|script|upgrade) [options]"
 		echo "  alan --help"
 		echo "  alan --version"
 		echo ""
+		echo "  i, init [template]  Initialize a project (default: default)"
 		echo "  f, bootstrap        Download tools for an environment (aka. fetch)"
 		echo "  b, build [-C 'dir'] Build the project, optionaly from a specific directory"
 		echo "  p, package          Package a project for deployment"
 		echo "  x, publish          Publish a project and migrations"
 		echo "  c, connect          Connect to an application-server"
 		echo "  s, script           List available scripts"
+		echo "  u, upgrade          Upgrade the platform or a system type (alan upgrade --help)"
 		echo ""
 		echo "Usage for alan package:"
 		echo "  alan package 'project.pkg' 'deployment' ['output']"
@@ -98,6 +1238,16 @@ case $1 in
 		echo "  alan package dist/project.pkg deployments/production dist/production.image"
 		echo ""
 		exit
+		;;
+
+	i | init)
+		if [[ $# -gt 2 ]]; then
+			echo "Incorrect number of arguments to subcommand 'init'. Run ./alan --help for help."
+			exit 1
+		fi
+		TEMPLATE=${2:-default}
+		curl -s --fail-with-body "https://dist.alan-platform.com/share/versions/$VERSION/templates/$TEMPLATE.tar.gz" | tar xzfC - "$SCRIPTDIR" --strip-components=1
+		(cd "$SCRIPTDIR"; ./alan f)
 		;;
 
 	p | package)
@@ -138,6 +1288,8 @@ case $1 in
 			popd >> /dev/null
 		fi
 		cp "$INSTALL_ROOT/versions.json" "$SCRIPTDIR/.alan/.versions-fetched.json"
+		assemble_agent_guide
+		seed_agent_files
 		echo "Done"
 		;;
 
@@ -200,7 +1352,13 @@ case $1 in
 		(shopt -s nullglob; "$INSTALL_ROOT/.alan/devenv/platform/project-build-environment/tools/publisher" "$2" "$3" "$INSTALL_ROOT/dist/project.pkg" -- ./dist/*.migration) | curl -s --fail-with-body --data-binary '@-' -H "X-Alan-Publish-Token: $4" "$5"
 		;;
 
+	u | upgrade)
+		shift 1
+		upgrade_main "$@"
+		;;
+
 	*)
 		echo "Unknown command, run with --help for available commands"
+		exit 1
 		;;
 esac

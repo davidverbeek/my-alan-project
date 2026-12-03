@@ -1,17 +1,14 @@
 {
-	"platform version": "2024.2",
+	"platform version": "2026.2",
 	"system types": {
 		"auto-webclient": {
-			"version": "yar.13"
+			"version": "zora.1"
 		},
 		"datastore": {
-			"version": "116"
+			"version": "119.2"
 		},
 		"session-manager": {
-			"version": "31"
-		},
-		"connector": {
-			"version": "36.7"
+			"version": "33"
 		}
 	}
 }

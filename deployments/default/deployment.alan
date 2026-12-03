@@ -6,7 +6,8 @@ external-systems
 systems
 	'client'
 		configuration: 'default'
-			'timezone' = "Europe/Amsterdam"
+			'application name' = "Alan Application"
+			'timezone'         = "Europe/Amsterdam"
 		instance-data: local
 
 	'sessions'
@@ -14,27 +15,15 @@ systems
 			'token interval'               = 86400 // 1 day
 			'token limit'                  = 2592000 // ~1 month (30 days)
 			'domain name'                  = none
-			'base uri'                     = "https://app.alan-platform.com/GYZS/auth/"
-			'known uris'                   = (
-				'https://app.alan-platform.com/GYZS/client/' = "Client"
-			)
+			'base uri'                     = ""
+			'known uris'                   = ( )
 			'openid authority issuer uris' = ( )
 			'openid authority client ids'  = ( )
 		instance-data: local
 
 	'server'
 		configuration: 'single-core'
-		instance-data: local @migrate
+		instance-data: local // @migrate
 		schedule: every day every hour
 			at 0
 			at 30
-
-	'connector-platform-versions'
-		configuration: 'default'
-		instance-data: local
-		schedule: never
-
-	'connector-gyzs-products'
-		configuration: 'default'
-		instance-data: local
-		schedule: never
