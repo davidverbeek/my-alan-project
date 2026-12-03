@@ -1,0 +1,14 @@
+root = root as $ (
+	'Platform Versions': group = (
+		'Last Synchronization': number = 42
+		'Platform Version': text = "❄☃❄"
+		'System Types': collection = <! !> none
+	)
+	'Results': group = (
+		'Message Results': collection = <! !> none
+		'Webservice Callbacks': collection = <! !> none
+	)
+	'Gyzs Products': group = (
+		'Products': collection = <! !> none
+	)
+)
