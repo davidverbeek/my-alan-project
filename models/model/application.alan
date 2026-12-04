@@ -2,7 +2,7 @@ users
 	anonymous
 
 interfaces
-	'gyzs-products' ( ) = .'Gyzs Products'
+	'gyzs-products' = .'Gyzs Products' ( )
 
 root {
 'Gyzs Products': group {
