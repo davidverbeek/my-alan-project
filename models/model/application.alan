@@ -5,7 +5,7 @@ interfaces
 	'gyzs-products' = .'Gyzs Products' ( )
 
 root {
-'Gyzs Products': group {
+'Gyzs Products': group = connection-config 'gyzs-products' {
 		can-update: interface 'gyzs-products'
 
 		'Synchronize Products': command { } external
