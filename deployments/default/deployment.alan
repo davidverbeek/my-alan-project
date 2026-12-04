@@ -27,3 +27,7 @@ systems
 		schedule: every day every hour
 			at 0
 			at 30
+
+	'connector-gyzs-products'
+		configuration: 'default'
+		schedule: never
