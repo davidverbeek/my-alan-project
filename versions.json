@@ -9,7 +9,7 @@
 		},
 		"session-manager": {
 			"version": "33"
-		}
+		},
 		"connector": {
 			"version": "39"
 		}
