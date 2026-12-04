@@ -1,4 +1,5 @@
 interfaces
+	'gyzs-products'
 
 models
 	'model'
@@ -10,7 +11,9 @@ systems
 		project / (
 			'interfaces' / (
 				'providing' / ( )
-				'consuming' / ( )
+				'consuming' / (
+					['gyzs-products'] = consume 'connector-gyzs-products'/'interface'
+				)
 			)
 			'model' = provide 'model'
 		)
@@ -24,7 +27,13 @@ systems
 		project / (
 			'model' = consume 'server'/'model'
 		)
+	'connector-gyzs-products': 'connector'
+		project / (
+			'interface' = provide 'gyzs-products'
+		)
+
 
 provided-connections
 	'auth' = 'sessions'::'http'
 	'client' = 'client'::'http'
+	'webservice' = 'connector-gyzs-products'::'http'
