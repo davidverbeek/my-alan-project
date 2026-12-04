@@ -31,9 +31,9 @@ systems
 	'connector-gyzs-products': 'connector'
 		project / (
 			'interface' = provide 'gyzs-products'
-			'integers' = ( )
-        	'texts' = ( )
 		)
+		keyset 'integers' = ( )
+    	keyset 'texts' = ( )
 
 
 provided-connections
