@@ -1,1 +1,11 @@
 imported-interfaces
+	'gyzs-products' = 'gyzs-products' ( ) (
+		'Synchronize Products': command => execute 'Synchronize Products' ( )
+		'Export Products': command => execute 'Export Products' ( )
+		'Products': collection = 'Products' (
+			'product_sku': text = 'product_sku'
+			'product_name': text = 'product_name'
+			'product_bp': number = 'product_bp'
+			'product_sp': number = 'product_sp'
+		)
+	)

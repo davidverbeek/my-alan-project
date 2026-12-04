@@ -4,6 +4,24 @@ users
 interfaces
 
 root {
+'Gyzs Products': group {
+		can-update: interface 'gyzs-products'
+
+		'Synchronize Products': command { } external
+		
+		'Products': collection ['product_id'] @descending: .'product_id' {
+			'product_id': text
+			'product_sku': text @identifying
+			'product_name': text
+			'product_bp': number 'decimal4'
+			'product_sp': number 'decimal4'
+		}
+	}
 }
 
 numerical-types
+'decimal4'
+		@numerical-type: (
+			label: ""
+			decimals: 4
+		)
