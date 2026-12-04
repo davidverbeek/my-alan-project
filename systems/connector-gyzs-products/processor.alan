@@ -1,40 +1,44 @@
 provider {
-	let $'response' = true => call 'network'::'http' with (
-		$'server'         = "https://gyzs.gyzsdevm2.hypernode.io"
-		$'path'           = "/pdata/pdata.json"
-		$'authentication' = unset
-		$'request'        = new (
-			'method' = option 'get'
-			'headers' = {
-				create [ "accept" ] "application/json"
-			}
-		)
-	) || throw "unable to perform request"
+    let $'response' = call 'network'::'http' (
+        $'server' = "https://gyzs.gyzsdevm2.hypernode.io"
+        $'path' = "/pdata/pdata.json"
+        $'authentication' = none
+        $'request' = (
+            'method' = option 'get'
+            'headers' = create [ "accept" ] "application/json"
+        )
+    ) || throw "unable to perform request"
 
-	switch $'response'.'status' => is ( 200 ) (
-		| true => {
-			let $'data' = ^ $'response'.'content' => call 'unicode'::'import' with ( $'encoding' = "UTF-8" ) => parse as JSON => decorate as collection {
-				'product_id': text
-				'sku': text
-				'name': text
-				'buying_price': integer << ( 4 )
-				'selling_price': integer << ( 4 )
-			} || throw "unable to parse JSON"
+    switch is ( $'response'.'status', 200 ) (
+        | true => {
+            let $'content' = call 'unicode'::'import' (
+                $'response'.'content'
+                $'encoding' = "UTF-8"
+            ) || throw "unable to decode response"
 
-			(
-				'Products' = walk $'data' as $ => create (
-					'product_id' = $ .'product_id'
-					'product_sku' = $ .'sku'
-					'product_name' = $ .'name'
-					'product_bp' = $ .'buying_price'
-					'product_sp' = $ .'selling_price'
-				)
-			)
-		}
-		| false => throw "unexpected response code"
-	)
+            let $'data' = parse $'content' as JSON < collection {
+                'product_id': text
+                'sku': text
+                'name': text
+                'buying_price': decimal 4
+                'selling_price': decimal 4
+            } > || throw "unable to parse JSON"
+
+            (
+                'Products' = walk $'data' as $ => create (
+                    'product_id' = $.'product_id'
+                    'product_sku' = $.'sku'
+                    'product_name' = $.'name'
+                    'product_bp' = $.'buying_price'
+                    'product_sp' = $.'selling_price'
+                )
+            )
+        }
+        | false => throw "unexpected response code"
+    )
 }
-// execute the above logic to provide a dataset directly when starting:
+
 init main
 
-routine 'sync' on command 'Synchronize Products' schedule
+routine 'sync' on root .'Synchronize Products' schedule
+
