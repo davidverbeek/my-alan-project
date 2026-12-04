@@ -27,9 +27,12 @@ systems
 		project / (
 			'model' = consume 'server'/'model'
 		)
+
 	'connector-gyzs-products': 'connector'
 		project / (
 			'interface' = provide 'gyzs-products'
+			'integers' = ( )
+        	'texts' = ( )
 		)
 
 
